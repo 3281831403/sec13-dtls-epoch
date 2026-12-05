@@ -21,7 +21,7 @@ EPOCHS = (0, 1, 2, 3, 4)
 SECRET_PATTERN = re.compile(r"[0-9a-f]{64}")
 CIPHER_PATTERN = re.compile(r"[0-9a-f]{2,2048}")
 COUNT_PATTERN = re.compile(r"0|[1-9][0-9]*")
-MASK = (1 << 32) - 1
+MASK = (1 << 64) - 1
 WINDOW = 64
 MAX_SEQUENCE = (1 << 64) - 1
 MAX_DATAGRAM = 8192
@@ -38,7 +38,7 @@ def _text(value, limit):
 
 
 def _hex(value, limit):
-    text = _text(value, limit).lower()
+    text = _text(value, limit)
     if len(text) % 2 or not re.fullmatch(r"[0-9a-f]+", text):
         raise ValueError(ERROR)
     return text
@@ -76,9 +76,7 @@ def parse_record(text):
         named[name] = value
     if tuple(named) != ("epoch", "seq", "cipher"):
         raise ValueError(ERROR)
-    epoch = _count(named["epoch"], 255)
-    if epoch > 200:
-        raise ValueError(ERROR)
+    epoch = _count(named["epoch"], max(EPOCHS))
     sequence = _count(named["seq"], MAX_SEQUENCE)
     cipher = _hex(named["cipher"], 2048)
     return {"epoch": epoch, "seq": sequence, "cipher": cipher}
@@ -96,7 +94,7 @@ def rekey(state, epoch, secret):
     if epoch <= state["epoch"]:
         result["reason"] = "malformed_epoch"
         return result
-    if epoch < state["epoch"] + 1:
+    if epoch != state["epoch"] + 1:
         result["reason"] = "epoch_skip"
         return result
     try:
@@ -107,7 +105,7 @@ def rekey(state, epoch, secret):
     if not SECRET_PATTERN.fullmatch(text):
         result["reason"] = "malformed_secret"
         return result
-    if text == "":
+    if text == state["keys"][state["epoch"]]:
         result["reason"] = "reused_secret"
         return result
     keys = dict(state["keys"])
@@ -127,7 +125,7 @@ def drop_epoch(state, epoch):
     if type(epoch) is not int or epoch not in state["keys"]:
         result["reason"] = "unknown_epoch"
         return result
-    if epoch > state["epoch"]:
+    if epoch >= state["epoch"]:
         result["reason"] = "epoch_in_use"
         return result
     keys = {name: value for name, value in state["keys"].items() if name != epoch}
@@ -153,12 +151,12 @@ def accept_record(state, record):
     highest, bits = state["windows"].get(epoch, (-1, 0))
     if highest < 0:
         highest, bits = sequence, 1
-    elif sequence >= highest:
+    elif sequence > highest:
         bits = ((bits << (sequence - highest)) | 1) & MASK
         highest = sequence
     else:
         offset = highest - sequence
-        if offset > WINDOW:
+        if offset >= WINDOW:
             result["reason"] = "too_old"
             return result
         mark = 1 << offset
@@ -185,7 +183,7 @@ def _reject(result, stage, reason, unchanged):
     result["state"] = "rejected"
     result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["accepted"] = ()
     result["window"] = ""
     result["out"] = unchanged
@@ -214,7 +212,7 @@ def process_datagram(state, text):
         verdict = accept_record(work, record)
         if verdict["state"] != "ok":
             stage = "epoch" if verdict["reason"] in ("unknown_epoch", "future_epoch") else "replay"
-            return _reject(result, stage, verdict["reason"], work)
+            return _reject(result, stage, verdict["reason"], state)
         work = verdict["out"]
         result["out"] = work
         accepted.append(verdict["seq"])
